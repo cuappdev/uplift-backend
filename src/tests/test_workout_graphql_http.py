@@ -84,9 +84,10 @@ class WorkoutGraphQLHTTPTests(WorkoutDatabaseTest):
 
     def test_owner_checkins_accept_legacy_and_optional_time_arguments(self):
         """Ignore client dates while preserving legacy argument compatibility."""
-        now = local("2026-10-28", 14)
+        now = local("2026-10-28", 14).replace(microsecond=123456)
+        expected_time = as_utc(now).replace(microsecond=0)
         with patch("src.schema.datetime", wraps=datetime) as clock:
-            clock.now.return_value = now
+            clock.now.return_value = as_utc(now)
             result = self.execute(
                 "mutation { setWorkoutGoals(userId: %s, workoutGoal: 5) { workoutGoal } }" % self.owner.id
             )
@@ -106,7 +107,7 @@ class WorkoutGraphQLHTTPTests(WorkoutDatabaseTest):
                     result = self.execute(query, variables)
                     self.assertNotIn("errors", result, result)
                     self.assertEqual(
-                        as_utc(datetime.fromisoformat(result["data"]["logWorkout"]["workoutTime"])), as_utc(now)
+                        as_utc(datetime.fromisoformat(result["data"]["logWorkout"]["workoutTime"])), expected_time
                     )
             # Check real API reads here instead of rebuilding a second schema.
             with patch("src.schema.Workout.get_query", side_effect=AssertionError("Unexpected workout history scan")):
@@ -130,6 +131,14 @@ class WorkoutGraphQLHTTPTests(WorkoutDatabaseTest):
             self.assertEqual(result["data"]["getWeeklyWorkoutDays"], ["Wednesday"])
         self.session.refresh(self.owner)
         self.assertEqual(self.session.query(Workout).count(), 4)
+        self.assertTrue(all(as_utc(workout.workout_time) == expected_time for workout in self.session.query(Workout)))
+        result = self.execute('{ getUserByNetId(netId: "tester") { workoutHistory { workoutTime } } }')
+        self.assertNotIn("errors", result, result)
+        history = result["data"]["getUserByNetId"][0]["workoutHistory"]
+        self.assertEqual(len(history), 4)
+        self.assertTrue(
+            all(as_utc(datetime.fromisoformat(workout["workoutTime"])) == expected_time for workout in history)
+        )
         self.assertEqual(self.owner.active_streak, 0)
 
     def test_selected_goal_and_current_week_goal_are_distinct_after_later_change(self):

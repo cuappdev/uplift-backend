@@ -1071,7 +1071,8 @@ class logWorkout(graphene.Mutation):
         # Capture time under the lock: a request waiting across Monday must
         # not write into a week the rollover worker has already finalized.
         # Ignore legacy client time; one instant drives the workout and day.
-        now = datetime.now(timezone.utc)
+        # Existing iOS date parsers require timestamps without fractional seconds.
+        now = datetime.now(timezone.utc).replace(microsecond=0)
         if workout_time is not None and abs((ensure_utc(workout_time) - now).total_seconds()) > 300:
             # No identity or supplied timestamp is logged. Offline credit is unsupported.
             logging.getLogger(__name__).warning(
