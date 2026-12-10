@@ -34,6 +34,7 @@ from src.utils.constants import (
     SHEET_COLUMN_TYPE,
     SHEET_DATE_FORMAT,
     WEB_BOWLING_FACILITY,
+    WEB_BUILDING_HEADING,
     WEB_BUILDING_PAGES,
     WEB_FITNESS_CENTER_LABELS,
     WEB_FITNESS_CENTER_URLS,
@@ -50,6 +51,10 @@ _MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
 _DATE_RANGE_RE = re.compile(
     r"(%s)\s+(\d{1,2})(?:,?\s+(\d{4}))?\s*-\s*(%s)\s+(\d{1,2}),?\s+(\d{4})" % (_MONTH, _MONTH), re.IGNORECASE
 )
+# "Dec 21 - Jan 17"
+_NO_YEAR_RANGE_RE = re.compile(r"(%s)\s+(\d{1,2})\s*-\s*(%s)\s+(\d{1,2})\b" % (_MONTH, _MONTH), re.IGNORECASE)
+# "through December 14, 2026" only says when hours end, so it isn't a date range
+_THROUGH_DATE_RE = re.compile(r"\b(?:through|until)\s+%s\s+\d{1,2}\b" % _MONTH, re.IGNORECASE)
 # "November 23 - 29, 2026"
 _SAME_MONTH_RANGE_RE = re.compile(r"(%s)\s+(\d{1,2})\s*-\s*(\d{1,2}),?\s+(\d{4})" % _MONTH, re.IGNORECASE)
 # "November 27, 2026"
@@ -156,11 +161,25 @@ def _parse_date(month, day, year):
     return datetime.strptime("%s %s %s" % (month[:3].title(), day, year), "%b %d %Y")
 
 
-def parse_date_range(text):
+def _closest_date_range(start_month, start_day, end_month, end_day, today):
+    """Return the (start, end) datetimes closest to today for a date range written without a year."""
+    candidates = []
+    for year in (today.year - 1, today.year, today.year + 1):
+        start = _parse_date(start_month, start_day, year)
+        end = _parse_date(end_month, end_day, year)
+        if end < start:
+            end = _parse_date(end_month, end_day, year + 1)
+        candidates.append((start, end))
+    return min(candidates, key=lambda dates: max(dates[0] - today, today - dates[1], timedelta(0)))
+
+
+def parse_date_range(text, today=None):
     """
     Return (start, end) datetimes for text like "November 23, 2026 - November 29, 2026 - Thanksgiving Break Hours".
 
-    Returns None if the text has no date.
+    Ranges with no year, like "Winter Break (Dec 21 - Jan 17)", use the year that
+    puts them closest to today. Returns None if the text has no date, or only
+    an end date like "Through December 14, 2026".
     """
     text = _normalize_text(text)
 
@@ -174,6 +193,10 @@ def parse_date_range(text):
     elif _SAME_MONTH_RANGE_RE.search(text):
         month, start_day, end_day, year = _SAME_MONTH_RANGE_RE.search(text).groups()
         start, end = _parse_date(month, start_day, year), _parse_date(month, end_day, year)
+    elif _NO_YEAR_RANGE_RE.search(text):
+        start, end = _closest_date_range(*_NO_YEAR_RANGE_RE.search(text).groups(), today=today or datetime.now())
+    elif _THROUGH_DATE_RE.search(text):
+        return None
     elif _SINGLE_DATE_RE.search(text):
         start = end = _parse_date(*_SINGLE_DATE_RE.search(text).groups())
     else:
@@ -262,13 +285,15 @@ def _row_with_days_down(grid):
     return [{"label": _cell_text(grid[0][0]), "href": None, "days": days}]
 
 
-def parse_hours_tables(html):
+def parse_hours_tables(html, today=None):
     """
     Return every hours table on a page.
 
     Each table is a dict with:
+        - `heading`     The text of the last heading before the table.
         - `caption`     The table caption text.
-        - `date_range`  (start, end) datetimes for special hours, or None.
+        - `date_range`  (start, end) datetimes for special hours, or None. Read from the
+                        caption, or from the table's top left cell if the caption has no dates.
         - `rows`        A list of {"label", "href", "days": {weekday index: cell text}}.
 
     Tables with neither days across the top nor days down the first column are skipped.
@@ -289,7 +314,9 @@ def parse_hours_tables(html):
             continue
 
         caption = _cell_text(table.find("caption"))
-        tables.append({"caption": caption, "date_range": parse_date_range(caption), "rows": rows})
+        date_range = parse_date_range(caption, today) or parse_date_range(_cell_text(grid[0][0]), today)
+        heading = _cell_text(table.find_previous(["h1", "h2", "h3", "h4", "h5", "h6"]))
+        tables.append({"heading": heading, "caption": caption, "date_range": date_range, "rows": rows})
     return tables
 
 
@@ -366,7 +393,7 @@ def parse_fitness_center_hours(html):
     Parse GYM_HOUR_BASE_URL into (regular_rows, special_rows) in sheet format.
 
     Regular rows come from the first regular hours table. Special rows come from
-    every table with a date range in its caption.
+    every table with a date range.
     """
     regular_rows, special_rows = [], []
     for table in parse_hours_tables(html):
@@ -381,14 +408,47 @@ def parse_fitness_center_hours(html):
     return regular_rows, special_rows
 
 
-def parse_building_hours(html, gym_name, label_keyword):
-    """Parse a building page into a list with one sheet-format row, or an empty list if none was found."""
-    for table in filter(_is_regular, parse_hours_tables(html)):
-        for row in table["rows"]:
-            if label_keyword in row["label"].lower():
-                return [_sheet_row(gym_name, _hours_by_day("%s building" % gym_name, row["days"]))]
-    logger.warning("No building hours found on the website for %s", gym_name)
-    return []
+def _building_row(table, label_keyword):
+    """Return the row with a building's hours, or None if the table is for something else (ex: courts)."""
+    for row in table["rows"]:
+        if label_keyword in row["label"].lower():
+            return row
+    # Some rows don't name the building, like "Hours through December 7"
+    if len(table["rows"]) == 1 and WEB_BUILDING_HEADING in table["heading"].lower():
+        return table["rows"][0]
+    return None
+
+
+def parse_building_hours(html, gym_name, label_keyword, today=None):
+    """
+    Parse a building page into a list with one sheet-format row, or an empty list if none was found.
+
+    Building hours are stored for the next 7 days, so each weekday is one date.
+    Its hours come from the table whose date range includes that date, or from
+    the regular hours table if there isn't one.
+    """
+    today = (today or datetime.now()).replace(hour=0, minute=0, second=0, microsecond=0)
+    regular, dated = None, []
+    for table in parse_hours_tables(html, today):
+        row = _building_row(table, label_keyword)
+        if row is None:
+            continue
+        if table["date_range"]:
+            dated.append((table["date_range"], row["days"]))
+        elif regular is None and _is_regular(table):
+            regular = row["days"]
+
+    days = {}
+    for offset in range(len(DAYS_OF_WEEK)):
+        date = today + timedelta(days=offset)
+        source = next((hours for (start, end), hours in dated if start <= date <= end), regular)
+        if source and date.weekday() in source:
+            days[date.weekday()] = source[date.weekday()]
+
+    if not days:
+        logger.warning("No building hours found on the website for %s", gym_name)
+        return []
+    return [_sheet_row(gym_name, _hours_by_day("%s building" % gym_name, days))]
 
 
 def parse_bowling_hours(html):
@@ -427,7 +487,7 @@ def fetch_web_regular_facility_rows():
 
 
 def fetch_web_building_rows():
-    """Regular building hours from the website. Pages that fail to load are skipped."""
+    """Building hours for the next 7 days from the website. Pages that fail to load are skipped."""
     rows = []
     for url, gym_name, label_keyword in WEB_BUILDING_PAGES:
         rows.extend(_scrape(url, parse_building_hours, gym_name, label_keyword) or [])

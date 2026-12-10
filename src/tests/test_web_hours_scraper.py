@@ -106,6 +106,33 @@ class TestWebsiteSnapshots(unittest.TestCase):
         # The site lists Teagle's Sunday as "11:30pm - 5:30pm", so it's left for the sheet to fill in.
         self.assertNotIn("Sunday", teagle)
 
+    def test_building_hours_use_the_table_for_each_date(self):
+        """Pages saved 2026-12-10, when every building listed study week, exam week, and winter break hours."""
+        pages = {"Helen Newman": "helen-newman-hall", "Noyes": "noyes-recreation-center", "Teagle": "teagle-hall"}
+
+        def hours(gym_name, *date):
+            html = fixture(pages[gym_name] + "-winter.html")
+            return parse_building_hours(html, gym_name, gym_name.lower(), datetime(*date, 15, 30))[0]
+
+        # Thursday of study week: the winter break table at the top of the page doesn't apply yet
+        noyes = hours("Noyes", 2026, 12, 10)
+        self.assertEqual((noyes["Thursday"], noyes["Sunday"]), ("10:00am - 11:00pm", "10:00am - 11:00pm"))
+        # The same 7 days reach into exam week
+        self.assertEqual(noyes["Monday"], "10:00am - 11:00pm")
+        self.assertEqual(hours("Noyes", 2026, 12, 14)["Sunday"], "10:00am - 4:00pm")
+        # "Dec 21 - Jan 17" has no year and crosses into the next one
+        for date in [(2026, 12, 21), (2027, 1, 11)]:
+            self.assertEqual({hours("Noyes", *date)[day] for day in DAYS_OF_WEEK}, {"Closed"})
+        # After the break, regular hours apply, from a row labeled "Hours through December 7"
+        self.assertEqual(hours("Noyes", 2027, 1, 18)["Monday"], "7:00am - 11:00pm")
+
+        # Teagle's regular hours are captioned "Through December 14, 2026"
+        teagle = hours("Teagle", 2026, 12, 10)
+        self.assertEqual((teagle["Monday"], teagle["Tuesday"]), ("7:00am - 11:00pm", "7:00am - 2:00pm"))
+        self.assertEqual(hours("Teagle", 2026, 12, 21)["Thursday"], "Closed")
+
+        self.assertEqual(hours("Helen Newman", 2026, 12, 21)["Friday"], "Closed")
+
     def test_bowling_hours(self):
         bowling = parse_bowling_hours(fixture("bowling.html"))[0]
 
@@ -143,6 +170,12 @@ class TestParsing(unittest.TestCase):
         self.assertEqual(parse_date_range("Nov 23 - 25, 2026"), (datetime(2026, 11, 23), datetime(2026, 11, 25)))
         self.assertEqual(parse_date_range("Labor Day: September 7, 2026"), (datetime(2026, 9, 7), datetime(2026, 9, 7)))
         self.assertIsNone(parse_date_range("Regular Semester Hours"))
+        self.assertIsNone(parse_date_range("Regular Semester Hours (Through December 14, 2026)"))
+
+    def test_parse_date_range_without_year(self):
+        winter_break = (datetime(2026, 12, 21), datetime(2027, 1, 17))
+        for today in [datetime(2026, 12, 10), datetime(2027, 1, 5), datetime(2027, 2, 1)]:
+            self.assertEqual(parse_date_range("Winter Break (Dec 21 - Jan 17)", today), winter_break)
 
     def test_rowspan(self):
         html = """

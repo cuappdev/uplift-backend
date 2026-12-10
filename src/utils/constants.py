@@ -213,6 +213,9 @@ WEB_BUILDING_PAGES = [
     (TEAGLE_BUILDING_URL, "Teagle", "teagle"),
 ]
 
+# Lowercase heading above the hours tables on building pages
+WEB_BUILDING_HEADING = "building hours"
+
 # Facility whose hours are on BOWLING_HOURS_URL
 WEB_BOWLING_FACILITY = "HNH Bowling"
 
